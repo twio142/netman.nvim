@@ -11,7 +11,7 @@ end
 --- This will reach out to an internal function for handling subtree navigation (ish?)
 M.open = function(state, callback)
     -- Probably should figure out how to get this to handle splits and such first?
-    ui.navigate(state)
+    ui.internal.navigate_node(state)
     do_callback(callback)
 end
 
@@ -99,7 +99,7 @@ local open_or_terminal = function(state, split_cmd)
     then
         return
     end
-    ui.navigate(state, nil, split_cmd)
+    ui.internal.navigate_node(state, nil, split_cmd)
 end
 
 --- Opens the node in a horizontal split. Hosts open a terminal,
@@ -118,7 +118,7 @@ end
 
 --- Opens the node in a new tab. Directory-ish nodes are simply expanded/collapsed
 M.open_tabnew = function(state, callback)
-    ui.navigate(state, nil, "tabnew")
+    ui.internal.navigate_node(state, nil, "tabnew")
     do_callback(callback)
 end
 

@@ -1,5 +1,11 @@
 local config = {
-    window = {}
+    window = {},
+    -- Reveal the remote file in the active buffer whenever it changes. Only files
+    -- whose node is already loaded in the tree are followed, so this never reaches
+    -- out to a remote host
+    follow_current_file = {
+        enabled = false
+    }
 }
 
 config.renderers =

@@ -1155,7 +1155,7 @@ end
 --- @param open_cmd string | nil
 ---     Optional vim command to open a file node with (EG "split", "vsplit", "tabnew").
 ---     Defaults to "edit". Ignored by anything that isn't a file
-function M.navigate(state, target_node, open_cmd)
+function M.internal.navigate_node(state, target_node, open_cmd)
     local tree = state.tree
     local render_tree = nil
     local render_parent = nil
@@ -1179,6 +1179,33 @@ function M.navigate(state, target_node, open_cmd)
         end
     end
     M.internal.finish_navigate(state, render_tree, render_parent, do_redraw_only)
+end
+
+--- The neo-tree source entrypoint, called by neo-tree itself (EG `:Neotree remote`).
+--- Neo-tree passes a local filesystem path to navigate to (the cwd, or the directory
+--- of the current buffer), which means nothing to a remote tree, so it is ignored
+--- @param state table
+---     The neo-tree state
+--- @param _ string | nil
+---     Path to navigate to (ignored)
+--- @param path_to_reveal string | nil
+---     Set when neo-tree was asked to reveal the current file (`:Neotree remote reveal`,
+---     or implied by follow_current_file). If that file is a remote one already loaded
+---     in the tree, it is revealed
+--- @param callback function | nil
+---     Called once the tree has been navigated
+function M.navigate(state, _, path_to_reveal, callback)
+    -- Resolve the buffer before navigating, while the window it came from is still known
+    local uri_to_reveal = path_to_reveal and M.internal.find_buffer_to_reveal(path_to_reveal)
+    -- Only render the tree if it isn't showing. When it is, navigating would act on
+    -- (toggle, or open) whatever node is under the cursor, which is not what was asked
+    if not state.tree or not neo_tree_renderer.window_exists(state) then
+        M.internal.navigate_node(state)
+    end
+    if uri_to_reveal then
+        M.internal.reveal_uri(state, uri_to_reveal)
+    end
+    if callback then callback() end
 end
 
 --- Creates (and moves to) a new window to dump something into.
@@ -1520,7 +1547,125 @@ function M.paste_node(state)
     end
 end
 
-function M.setup()
+-- Node ids are URIs, so anything that isn't one can't be in the tree
+local function is_uri(name)
+    return name:match('^[%w%+%-%.]+://') ~= nil
+end
+
+--- Finds the remote buffer neo-tree was asked to reveal.
+--- Neo-tree hands us the path to reveal run through its path normalizer, which
+--- mangles URIs (`ssh://host///a` becomes `ssh:/host/a`), so it can't be used as a
+--- node id. Instead, look for the buffer whose (normalized) name matches it,
+--- preferring the buffer in the window the tree was opened from
+--- @param path_to_reveal string
+--- @return string | nil
+function M.internal.find_buffer_to_reveal(path_to_reveal)
+    local candidates = { vim.api.nvim_get_current_buf() }
+    local previous_win = vim.fn.win_getid(vim.fn.winnr('#'))
+    if previous_win ~= 0 then
+        table.insert(candidates, vim.api.nvim_win_get_buf(previous_win))
+    end
+    vim.list_extend(candidates, vim.api.nvim_list_bufs())
+    for _, bufnr in ipairs(candidates) do
+        local name = vim.api.nvim_buf_get_name(bufnr)
+        if is_uri(name) and (name == path_to_reveal or neo_tree_utils.normalize_path(name) == path_to_reveal) then
+            return name
+        end
+    end
+end
+
+--- Reveals (expands to and moves the tree cursor onto) the node for a remote uri.
+--- This intentionally never reads from a remote host: the uri is only revealed
+--- if its node is already in the tree (IE, it was opened from netman or its parent
+--- directory has been browsed). Collapsed ancestors are expanded locally.
+--- The current window is not changed
+--- @param state table
+---     The neo-tree state
+--- @param uri string
+function M.internal.reveal_uri(state, uri)
+    if not state.tree or not neo_tree_renderer.window_exists(state) then
+        return
+    end
+    local nui_node = state.tree:get_node(uri)
+    if not nui_node then
+        logger.trace2f("%s is not loaded in the tree, not following it", uri)
+        return
+    end
+    local current_node = state.tree:get_node()
+    if current_node and current_node:get_id() == uri then
+        return
+    end
+    local parent_id = nui_node:get_parent_id()
+    while parent_id do
+        local parent = state.tree:get_node(parent_id)
+        if not parent then break end
+        parent:expand()
+        local mapped_parent = M.internal.node_map[parent_id]
+        if mapped_parent then
+            mapped_parent.extra.nui_node._is_expanded = true
+        end
+        parent_id = parent:get_parent_id()
+    end
+    neo_tree_renderer.redraw(state)
+    neo_tree_renderer.focus_node(state, uri, true)
+end
+
+--- Keeps neo-tree's notion of this source's "cwd" (state.path) a parent of the current buffer.
+--- Neo-tree's command handling is built around the filesystem source: when asked to reveal a
+--- file (`:Neotree remote reveal`, or implied by follow_current_file) that is not under
+--- state.path, it prompts to change the cwd to the file's directory. A remote tree has no cwd,
+--- so that prompt is meaningless. The remote source doesn't use state.path for anything else
+function M.internal.sync_state_path()
+    if vim.bo.filetype == 'neo-tree' or vim.bo.filetype == 'neo-tree-popup' then
+        return
+    end
+    local name = vim.api.nvim_buf_get_name(0)
+    local state = require("neo-tree.sources.manager").get_state(M.name)
+    if is_uri(name) then
+        -- Neo-tree normalizes `ssh://host///a` into `ssh:/host/a`, so `ssh:` is a parent of it
+        state.path = neo_tree_utils.normalize_path(name):match('^[^/]+')
+    else
+        state.path = '/'
+    end
+end
+
+--- Reveals the remote file in the current buffer in the tree (follow_current_file)
+function M.internal.follow_current_file()
+    if vim.bo.filetype == 'neo-tree' or vim.bo.filetype == 'neo-tree-popup' then
+        return
+    end
+    local uri = vim.api.nvim_buf_get_name(0)
+    if not is_uri(uri) then
+        return
+    end
+    local state = require("neo-tree.sources.manager").get_state(M.name)
+    if state.current_position == 'float' then
+        return
+    end
+    M.internal.reveal_uri(state, uri)
+end
+
+function M.follow()
+    neo_tree_utils.debounce(
+        "netman-neo-tree-follow",
+        M.internal.follow_current_file,
+        100,
+        neo_tree_utils.debounce_strategy.CALL_LAST_ONLY
+    )
+end
+
+function M.setup(config)
+    config = config or {}
+    require("neo-tree.sources.manager").subscribe(M.name, {
+        event = neo_tree_events.VIM_BUFFER_ENTER,
+        handler = M.internal.sync_state_path
+    })
+    if config.follow_current_file and config.follow_current_file.enabled then
+        require("neo-tree.sources.manager").subscribe(M.name, {
+            event = neo_tree_events.VIM_BUFFER_ENTER,
+            handler = M.follow
+        })
+    end
     logger.debug("Initializing Neotree Node Type Navigation Map")
     M.internal.navigate_map[M.constants.ROOT_IDS.NETMAN_PROVIDERS] = navigate_root_provider
     M.internal.navigate_map[M.constants.ROOT_IDS.NETMAN_FAVORITES] = navigate_directory

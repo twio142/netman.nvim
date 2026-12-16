@@ -65,7 +65,14 @@ require("neo-tree").setup({
             -- Just add the netman source as well
             { source = "remote" }
         }
-    }
+    },
+    remote = {
+        -- Optional. Reveal the remote file in the active buffer whenever it changes,
+        -- and when the tree is opened. Without it, `:Neotree remote reveal` reveals it
+        -- on demand. Only files already loaded in the tree (opened from it, or whose
+        -- directory you have browsed) are revealed; this never connects to a host on its own
+        follow_current_file = { enabled = true },
+    },
 })
 ```
 The above will get you something that looks like this  
