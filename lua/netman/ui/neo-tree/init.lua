@@ -416,7 +416,7 @@ local function open_uri(uri, link_callback, dest_callback, message_callback)
     local _type = nil
     local render_tree = nil
     logger.tracef("Opening Node: %s", uri)
-    M.internal.current_process_handle = netman_api.read(uri, {}, function(data, complete)
+    local on_read = function(data, complete)
         if data and not data.success then
             -- There was a failure of some kind!
             if data.message then
@@ -454,28 +454,42 @@ local function open_uri(uri, link_callback, dest_callback, message_callback)
         else
             return open_stream(data.data)
         end
-    end)
+    end
+    local result = netman_api.read(uri, {}, on_read)
+    -- A file that is already open is served from netman's file cache: read returns the
+    -- result directly instead of calling back with it
+    if result and result.success ~= nil then
+        M.internal.current_process_handle = nil
+        return on_read(result, true)
+    end
+    M.internal.current_process_handle = result
 end
 
 local function navigate_uri(nui_node, state, complete_callback, remaining_uris, focus_node, open_cmd)
     -- TODO: We need something to prevent accidentally executing "multiple" reads at once
     local node = get_mapped_node(nui_node)
-    if nui_node:is_expanded() then
-        -- Collapse the node and return
-        nui_node:collapse()
-        node.extra.nui_node._is_expanded = false
-        return nil, true
-    end
-    if nui_node:has_children() then
-        nui_node:expand()
-        node.extra.nui_node._is_expanded = true
-        return nil, true
+    -- Files are never expanded: they are opened again on every navigate
+    local is_file = node.type == M.constants.TYPES.NETMAN_FILE
+    if not is_file then
+        if nui_node:is_expanded() then
+            -- Collapse the node and return
+            nui_node:collapse()
+            node.extra.nui_node._is_expanded = false
+            return nil, true
+        end
+        if nui_node:has_children() then
+            nui_node:expand()
+            node.extra.nui_node._is_expanded = true
+            return nil, true
+        end
     end
 
     -- TODO: Kinda ick but honestly not the worst thing I have ever done
     local wrapped_callback = function(...)
-        nui_node:expand()
-        node.extra.nui_node._is_expanded = true
+        if not is_file then
+            nui_node:expand()
+            node.extra.nui_node._is_expanded = true
+        end
         local uris = remaining_uris or {}
         if node.extra.entrypoint then
             if type(node.extra.entrypoint) == 'function' then
